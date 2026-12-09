@@ -1,6 +1,7 @@
 import QtQuick 2.7
 import Lomiri.Components 1.3
 import "../Theme"
+import "../services/NavPerf.js" as NavPerf
 
 // Per-tab master-detail: phones push full-screen, wide windows split list + detail (two real PageStacks, not AdaptivePageLayout)
 Item {
@@ -72,6 +73,8 @@ Item {
     }
     // Leaving a destination drops the detail it opened along with it.
     function popMaster() {
+        NavPerf.mark("feedClose");
+        NavPerf.log("close My Feed (was open " + NavPerf.since("feedOpen") + "ms)");
         while (detailStack.depth > 0) detailStack.pop();
         if (rootStack.depth > 1) rootStack.pop();
     }
@@ -110,6 +113,8 @@ Item {
                                          ? rootStack.currentPage.emptyDetailIconName : emptyDetailIconName
     readonly property string _emptyMessage: (rootStack.currentPage && rootStack.currentPage.emptyDetailMessage)
                                             ? rootStack.currentPage.emptyDetailMessage : emptyDetailMessage
+    // Page-supplied empty pane
+    readonly property var _emptyComponent: (rootStack.currentPage && rootStack.currentPage.emptyDetailComponent) || null
 
     Item {
         id: listPane
@@ -160,6 +165,7 @@ Item {
                 anchors.centerIn: parent
                 spacing: units.gu(1)
                 visible: root.split && root._detailCount === 0 && root._emptyMessage !== ""
+                         && !root._emptyComponent
                 Icon {
                     anchors.horizontalCenter: parent.horizontalCenter
                     width: units.gu(6); height: width
@@ -172,6 +178,19 @@ Item {
                     text: root._emptyMessage
                     color: Style.textSecondary
                 }
+            }
+
+            Loader {
+                id: emptyLoader
+                // Latched: survives opening a post
+                property bool _seen: false
+                readonly property bool _showing: root.split && root._detailCount === 0 && !!root._emptyComponent
+                on_ShowingChanged: if (_showing) _seen = true
+                Component.onCompleted: if (_showing) _seen = true
+                anchors.fill: parent
+                active: _seen && !!root._emptyComponent
+                visible: _showing
+                sourceComponent: root._emptyComponent
             }
         }
 

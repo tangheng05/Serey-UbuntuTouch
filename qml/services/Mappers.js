@@ -112,17 +112,53 @@ function voterNames(arr) {
     return out;
 }
 
+// Note flag; older rows fall back to web's shape check
+function isNote(raw) {
+    if (raw.is_note === true || raw.is_note === "true") return true;
+    if (raw.is_note === false || raw.is_note === "false") return false;
+    return String(raw.title || "").trim() === "" && parseList(raw.image_url).length === 0;
+}
+
+// Note HTML -> plain text, line breaks kept
+function noteText(html) {
+    if (!html || html === "##no-text##") return "";
+    return String(html)
+        .replace(/<br\s*\/?>/gi, "\n")
+        .replace(/<\/(?:p|div|li)>/gi, "\n")
+        .replace(/<[^>]+>/g, "")
+        .replace(/&nbsp;/g, " ").replace(/&lt;/g, "<").replace(/&gt;/g, ">")
+        .replace(/&quot;/g, "\"").replace(/&#39;/g, "'").replace(/&amp;/g, "&")
+        .replace(/\n{3,}/g, "\n\n")
+        .trim();
+}
+
+// Note align from body text-align, like web getNoteMediaAlign
+function noteAlign(html, fallback) {
+    var s = String(html || "");
+    var m = /text-align\s*:\s*(left|center|right|justify)/i.exec(s)
+         || /\bql-align-(left|center|right|justify)\b/i.exec(s);
+    var v = m ? m[1].toLowerCase() : String(fallback || "left").toLowerCase();
+    return (v === "center" || v === "right") ? v : "left";
+}
+
 function toPost(raw) {
     raw = raw || {};
     // Built once instead of recomputed per field below (was parsed/walked multiple times)
     var cats = parseList(raw.categories);
     var voters = voterNames(raw.voters);
     var flaggers = voterNames(raw.flaggers);
+    var note = isNote(raw);
     return {
         id: raw.id,
         author: raw.author || "",
         permlink: raw.permlink || "",
-        title: raw.title || "(untitled)",
+        title: raw.title || (note ? "" : "(untitled)"),
+        // Note fields
+        isNote: note,
+        noteText: note ? noteText(raw.description || raw.short_desc || "") : "",
+        noteVideo: parseList(raw.videos)[0] || "",
+        mediaAlign: note ? noteAlign(raw.description || raw.short_desc, raw.media_alignment)
+                         : (raw.media_alignment || "left"),
         body: raw.description || "",
         excerpt: stripHtml(raw.short_desc || raw.description || "", 180),
         thumbnail: firstImage(raw),
@@ -149,6 +185,8 @@ function toPost(raw) {
         communityId: toInt(raw.community_id),
         checkmark: raw.checkmark_icon || "",
         postToBlockchain: onChainFlag(raw),
+        // Winston flag; badge is owner-only
+        isAiGenerated: raw.is_ai_generated === true || raw.is_ai_generated === "true",
         // Edit prefill: without this an edit would send the ceiling back as 0 and
         // quietly widen a capped post's audience.
         publishCeilingId: publishCeiling(raw)
@@ -248,6 +286,24 @@ function toVideo(raw) {
     };
 }
 
+// Each country has one "Anonymous <Country>" community (serey-api's
+// create-anonymous-communities script names them so). Pickers hide them. List
+// endpoints don't send is_anonymous, so the name is the signal; the flag wins if sent.
+function isAnonymousCommunity(raw) {
+    if (!raw) return false;
+    if (raw.is_anonymous === true) return true;
+    return /^anonymous\s/i.test(raw.title || raw.name || "");
+}
+
+// Children that are real communities (not the country's own anonymous one).
+function realChildCount(raw) {
+    var kids = (raw && Array.isArray(raw.child_communities)) ? raw.child_communities : [];
+    var n = 0;
+    for (var i = 0; i < kids.length; i++)
+        if (!isAnonymousCommunity(kids[i])) n++;
+    return n;
+}
+
 function toCommunity(raw) {
     raw = raw || {};
     return {
@@ -262,8 +318,9 @@ function toCommunity(raw) {
         allowPost: !!raw.is_allow_post,
         // Gates the Video upload FAB independently of the blog flag
         videoAllowPost: !!raw.video_is_allow_post,
-        // Used to hide empty countries from the picker
-        childCount: Array.isArray(raw.child_communities) ? raw.child_communities.length : 0
+        // Used to hide empty countries from the pickers. A country holding only its
+        // anonymous community (e.g. Singapore) has no real community yet: counts 0.
+        childCount: realChildCount(raw)
     };
 }
 
@@ -323,5 +380,54 @@ function toDevice(raw) {
         city: devicePlace(raw.city_name),
         country: devicePlace(raw.country_name),
         lastActiveAt: raw.last_active_at || ""
+    };
+}
+
+// Podcast episode (port of web apiToUiEpisode)
+function toEpisode(raw) {
+    var type = raw.content_type;
+    var url = raw.content_url || "";
+    if (!type) {
+        if (raw.is_video === true || raw.is_video === 1) type = "video";
+        else if (raw.is_video === false || raw.is_video === 0) type = "audio";
+        else type = "link";
+    }
+    // Old rows saved as link before content_type was fixed
+    if (type === "link" && url) {
+        if (/\.(mp3|wav|ogg|m4a|aac|flac|opus)(\?|$)/i.test(url) || /\/audios?\//i.test(url)) type = "audio";
+        else if (/\.(mp4|webm|mov|avi|mkv)(\?|$)/i.test(url) || /\/videos?\//i.test(url)) type = "video";
+    }
+    var ep = toInt(raw.episode_number);
+    return {
+        id: raw.id,
+        episodeNumber: ep,
+        episodeLabel: ep ? "Ep. " + (ep < 10 ? "0" + ep : String(ep)) : "",
+        duration: raw.duration ? raw.duration + " min" : "",
+        title: raw.title || "",
+        description: raw.description || "",
+        thumbnail: raw.thumbnail_url || "",
+        contentType: type,
+        contentUrl: url,
+        seasonNumber: raw.season_number != null ? toInt(raw.season_number) : 1,
+        seasonTitle: raw.season_title || "",
+        author: raw.author || "",
+        permlink: raw.permlink || raw.slug || "",
+        slug: raw.slug || "",
+        communityId: toInt(raw.community_id),
+        // API withholds content_url for premium when locked
+        isLocked: !!raw.is_premium_locked,
+        accessType: toInt(raw.access_type) || 1,
+        // undefined = row didn't say, 0 = everywhere
+        publishCeilingId: raw.publish_scope_community_id === undefined ? undefined : publishCeiling(raw),
+        // synced from an outside feed; the API ignores media edits on these
+        sourceId: raw.source_id || null,
+        voters: voterNames(raw.voters),
+        flaggers: voterNames(raw.flaggers),
+        payout: raw.pending_payout_value || "0.000 SEREY",
+        earnsRewards: !!raw.earns_rewards,
+        onChainAt: raw.on_chain_at || "",
+        createdAt: raw.created_at || "",
+        // imports keep their original date in published_at
+        releaseDate: raw.published_at || raw.created_at || ""
     };
 }

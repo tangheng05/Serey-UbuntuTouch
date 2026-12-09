@@ -32,6 +32,8 @@ RowLayout {
     property bool showComments: true
     property bool showShare: true
     property bool showVotersLabel: false
+    // "Made with AI" mark before upvote
+    property bool showAi: false
     // Narrow host (detail side rail): shortens the coin pill (icon only, no unit word) so
     // the row still fits. Alignment is unchanged, the pill stays on the bar's right edge.
     property bool compact: false
@@ -283,6 +285,38 @@ RowLayout {
         }
     }
 
+    // AI mark, light blue pill
+    Rectangle {
+        visible: bar.showAi
+        Layout.alignment: Qt.AlignVCenter
+        Layout.preferredWidth: aiRow.width + Style.spacingM
+        Layout.preferredHeight: units.gu(3.25)
+        radius: Style.pillRadius
+        color: Qt.rgba(0x38 / 255, 0xb6 / 255, 0xff / 255, 0.15)
+
+        Row {
+            id: aiRow
+            anchors.centerIn: parent
+            spacing: units.dp(2)
+            Label {
+                anchors.verticalCenter: parent.verticalCenter
+                text: "AI"
+                // Matches AI icon
+                font.pixelSize: Style.fontMedium
+                font.weight: Font.DemiBold
+                color: "#38b6ff"
+            }
+            Image {
+                anchors.verticalCenter: parent.verticalCenter
+                source: Qt.resolvedUrl("../../assets/serey-ai.png")
+                width: units.gu(2.5); height: width
+                sourceSize.width: width * 2
+                fillMode: Image.PreserveAspectFit
+                smooth: true
+            }
+        }
+    }
+
     // Upvote / like: hollow outline when not voted, filled blue when voted.
     AbstractButton {
         id: upvoteBtn
@@ -445,10 +479,11 @@ RowLayout {
     Item {
         Layout.fillWidth: true
         Layout.preferredHeight: units.gu(3.5)
-        visible: bar.onChain && bar.payout.length > 0 && bar.voteType !== "comment"
 
+        // spacer stays, keeps icons packed left
         CoinValue {
             id: payoutPill
+            visible: bar.onChain && bar.payout.length > 0 && bar.voteType !== "comment"
             anchors { right: parent.right; verticalCenter: parent.verticalCenter }
             // In a side rail the bar's right edge is the window frame, so keep a little air
             // there. Elsewhere the pill sits flush, level with the vote icons on the left.

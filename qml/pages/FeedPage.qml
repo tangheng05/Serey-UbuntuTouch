@@ -9,6 +9,7 @@ import "../services/FollowService.js" as FollowService
 import "../services/CommunitySubscriberService.js" as SubscriberService
 import "../services/HiddenPosts.js" as HiddenPosts
 import "../services/BlockedUsers.js" as BlockedUsers
+import "../services/NavPerf.js" as NavPerf
 
 Page {
     id: page
@@ -25,6 +26,48 @@ Page {
     // leading column and its own pushes go to the tab's detail column. No private split.
     readonly property string emptyDetailIconName: "stock_note"
     readonly property string emptyDetailMessage: Lang.tr("Select a post to read")
+    // Suggested posts, not the placeholder
+    readonly property Component emptyDetailComponent: Component {
+        SuggestedPostsPanel {
+            feedRows: page.overviewRows
+            feedLoading: page.overviewLoading
+            onPostRequested: page.openDetail(Qt.resolvedUrl("PostDetailPage.qml"),
+                { author: post.author, permlink: post.permlink, title: post.title, seedPost: post })
+        }
+    }
+
+    // Wide + nothing open = the overview is on screen; keep it current
+    readonly property bool overviewShowing: page.splitOpen && page.stackDepth <= 2 && page.visible
+    Timer {
+        interval: 300000
+        repeat: true
+        running: page.overviewShowing && Net.online && Session.isLoggedIn
+        onTriggered: if (!page.loading) page.refresh(true)
+    }
+    // Plain copies of the first feed rows for the overview pane (a dynamicRoles row
+    // wraps arrays, so the pane can't rank straight off the model).
+    property var overviewRows: []
+    readonly property bool overviewLoading: feedModel.count === 0 && (page.loading || !page.followingLoaded)
+    readonly property var _overviewFields: ["author", "permlink", "title", "thumbnail", "authorImage", "date",
+        "votes", "comments", "payout", "isNote", "noteText", "noteVideo", "primaryCategory",
+        "community", "communityId", "excerpt", "_kind"]
+    function _publishOverview() {
+        var out = [];
+        var n = Math.min(feedModel.count, 60);
+        for (var i = 0; i < n; i++) {
+            var m = feedModel.get(i), c = {};
+            for (var f = 0; f < page._overviewFields.length; f++)
+                c[page._overviewFields[f]] = m[page._overviewFields[f]];
+            out.push(c);
+        }
+        page.overviewRows = out;
+    }
+    // Coalesces a burst of row changes (sync, hide, append) into one copy
+    Timer { id: overviewTimer; interval: 60; onTriggered: page._publishOverview() }
+    Connections {
+        target: feedModel
+        function onCountChanged() { overviewTimer.restart(); }
+    }
     readonly property bool splitOpen: !!(page.pageStack && page.pageStack.columns > 1)
 
     property Item keyboardFocusItem: emptyState.visible ? emptyState : list
@@ -82,6 +125,7 @@ Page {
     property int autoFetches: 0
 
     property bool refreshing: false
+    property bool _quietRefresh: false
     // True while the rows on screen came from FeedCache rather than the network.
     property bool showingCached: false
 
@@ -89,6 +133,8 @@ Page {
     property var followingSet: ({})
     property var subscribedSet: ({})
     property bool followingLoaded: false
+    // Follows anyone: no platform pitch
+    readonly property bool followsSomeone: Object.keys(page.followingSet).length > 0
     // Set by reload()/refresh(): next batch REPLACES the list via _syncRows, not append.
     property bool _firstRound: false
 
@@ -273,6 +319,7 @@ Page {
             feedModel.append(rows[j]);
         while (feedModel.count > rows.length)
             feedModel.remove(feedModel.count - 1);
+        overviewTimer.restart();
     }
 
     // Paints last-seen cached rows so reopening shows content instantly.
@@ -281,6 +328,7 @@ Page {
         if (!cached) return false;
         _syncRows(_filterRows(cached));
         page.showingCached = feedModel.count > 0;
+        NavPerf.log("My Feed cached rows painted +" + NavPerf.since("feedOpen") + "ms (" + feedModel.count + " rows)");
         return page.showingCached;
     }
 
@@ -298,7 +346,9 @@ Page {
         id: endRecheck
         interval: 120
         repeat: false
-        onTriggered: if (!page.loading && !page._allEnded() && page.errorMsg === "" && list.atYEnd) {
+        // Empty list is always atYEnd; would reset the cap forever
+        onTriggered: if (!page.loading && !page._allEnded() && page.errorMsg === ""
+                         && feedModel.count > 0 && list.atYEnd) {
                          page.autoFetches = 0;   // a user-position continue is a fresh burst
                          page.loadMore();
                      }
@@ -335,6 +385,7 @@ Page {
             if (page._firstRound) {
                 // First batch replaces list in place: no flash, refresh doesn't rebuild delegates.
                 page._syncRows(rows);
+                NavPerf.log("My Feed network rows +" + NavPerf.since("feedOpen") + "ms (" + rows.length + " rows)");
                 page._firstRound = false;
                 page.showingCached = false;
                 FeedCache.put(page._cacheKey(), rows);
@@ -455,7 +506,14 @@ Page {
         if (page.followingLoaded || !Session.isLoggedIn) { next(); return; }
         var pending = 2;
         // Same destroyed-page guard as loadMore's callbacks.
-        function done() { if (!page) return; if (--pending === 0) { page.followingLoaded = true; next(); } }
+        function done() {
+            if (!page) return;
+            if (--pending === 0) {
+                NavPerf.log("My Feed follow lists " + NavPerf.since("feedFollows") + "ms");
+                page.followingLoaded = true; next();
+            }
+        }
+        NavPerf.mark("feedFollows");
         FollowService.listAllFollowings(Config.baseUrl, Session.token,
             function (map) { if (page) page.followingSet = map; done(); }, done);
         SubscriberService.fetchSubscribed(Config.baseUrl, Session.token,
@@ -489,8 +547,12 @@ Page {
         });
     }
 
-    function refresh() {
+    // quiet: no pull-to-refresh indicator. Flipping PullToRefresh.refreshing from code
+    // makes Lomiri's style animate contentY to the last drag's (stale) position and back,
+    // which scrolled the feed after a Subscribe.
+    function refresh(quiet) {
         if (page.refreshing) return;
+        page._quietRefresh = !!quiet;
         page.refreshing = true;
         page.reqEpoch++;
         page._abortInflight();
@@ -569,8 +631,10 @@ Page {
         // Uses Lomiri ListItem's own key-nav frame; custom highlight double-ringed (see NewsPage).
 
         PullToRefresh {
-            refreshing: page.refreshing
-            onRefresh: page.refresh()
+            refreshing: page.refreshing && !page._quietRefresh
+            // A pull during a quiet refresh adopts it, so this binding still ends
+            // true -> false and the style leaves its refreshing state.
+            onRefresh: if (page.refreshing) page._quietRefresh = false; else page.refresh()
             content: Label {
                 text: Lang.tr("Pull to refresh")
                 opacity: list.dragging ? 1 : 0
@@ -586,7 +650,7 @@ Page {
             width: list.width
             height: contentLoader.height
             property var postData: feedModel.get(index)
-            readonly property bool isVideo: postData && postData._kind === "video"
+            readonly property bool isVideo: !!postData && postData._kind === "video"
             // Dark-greys the row whose article is currently open in the detail pane (wide layout only).
             color: (page.splitOpen && page.openPermlink !== "" && postData && postData.permlink === page.openPermlink)
                 ? Style.iconBackground : Style.surface
@@ -723,6 +787,46 @@ Page {
             }
         }
 
+        // Readers with a feed get suggestions too, like the web: platforms they haven't
+        // joined, country first. Collapses to nothing when there are none to offer.
+        header: Item {
+            width: list.width
+            readonly property bool active: Session.isLoggedIn && feedModel.count > 0 && !page.splitOpen
+                                            && page.followingLoaded && !page.followsSomeone
+            onActiveChanged: if (active) feedPlatforms.load()
+            Component.onCompleted: if (active) feedPlatforms.load()
+            id: suggestHeader
+            height: active && (feedPlatforms.loading || feedPlatforms.suggested.length > 0)
+                    ? headCol.height : 0
+            clip: true
+            // Skeleton -> rows is the same height. Only shrinking animates (fewer picks
+            // than placeholders, or none): growing would slide the posts down.
+            Behavior on height {
+                enabled: suggestHeader.height > 0
+                NumberAnimation { duration: 200; easing.type: Easing.OutQuad }
+            }
+            // Lands after the first posts, and ListView keeps item 0 pinned while a header
+            // grows, so it opened scrolled off the top. Reveal it unless the reader moved.
+            onHeightChanged: if (height > 0 && !list.moving
+                                 && list.contentY - list.originY <= height + units.gu(1))
+                                 list.positionViewAtBeginning()
+
+            // Lomiri section: small grey header, then flat rows; the last row's divider
+            // separates it from the feed.
+            Column {
+                id: headCol
+                width: parent.width
+
+                ListSectionHeader { text: Lang.tr("Suggested platforms") }
+                PlatformSuggestions {
+                    id: feedPlatforms
+                    width: parent.width
+                    onSubscribed: emptyStateRefetch.restart()
+                    onCommunityRequested: page.openCommunity(community)
+                }
+            }
+        }
+
         footer: Item {
             width: list.width
             height: units.gu(6)
@@ -775,19 +879,39 @@ Page {
         }
     }
 
-    // ErrorState carries the offline panel itself, so this covers both cases.
     ErrorState {
         anchors.fill: list
         autoRetry: false   // the Net handler above already reloads and resumes paging
-        visible: page.errorMsg !== "" && feedModel.count === 0
+        // Offline is the cover below; this stays the online-error panel only.
+        visible: Net.online && page.errorMsg !== "" && feedModel.count === 0
         message: page.errorMsg
         onRetry: page.reload()
+    }
+
+    // Same offline cover as News/Video: it outlives the reload that clears errorMsg, so the
+    // panel waits for "Press to connect" instead of vanishing the moment we're back.
+    Rectangle {
+        id: offlineCover
+        anchors.fill: list
+        visible: !Net.online || Net.justReconnected
+        color: Style.surface
+        z: 2
+        // Swallow taps so the list can't be scrolled or opened behind the panel.
+        MouseArea { anchors.fill: parent }
+        OfflineState {
+            anchors.fill: parent
+            opacity: offlineCover.visible ? 1 : 0
+            Behavior on opacity { NumberAnimation { duration: 200; easing.type: Easing.OutQuad } }
+            onRetry: page.reload()
+        }
     }
     // Empty + logged in = follows nobody; offer the fix instead of a dead end.
     FeedEmptyState {
         id: emptyState
         anchors { top: topBar.bottom; bottom: parent.bottom; left: parent.left; right: parent.right }
         leadingWidth: 0
+        // Wide: posts live in the side panel
+        showPosts: !page.splitOpen
         visible: !page.loading && page.errorMsg === "" && feedModel.count === 0
                  && Session.isLoggedIn
         // Coalesces a burst of follows into one refetch (refresh() drops overlapping calls).
@@ -805,15 +929,17 @@ Page {
             { author: post.author, permlink: post.permlink, title: post.title, seedPost: post })
         onVideoRequested: page.openDetail(Qt.resolvedUrl("VideoDetailPage.qml"), { video: video })
         onLoginRequested: page.pageStack.push(Qt.resolvedUrl("LoginPage.qml"))
-        // Same as picking the platform from the community pill.
-        onCommunityRequested: {
-            if (!Config.selectCommunityById(community.id)) {
-                Toast.show(Lang.tr("That platform isn't available right now."));
-                return;
-            }
-            if (page.pageStack && page.pageStack.depth > 1) page.closeFeed();
-            Nav.goToTab(0);
+        onCommunityRequested: page.openCommunity(community)
+    }
+
+    // Same as picking the platform from the community pill.
+    function openCommunity(community) {
+        if (!Config.selectCommunityById(community.id)) {
+            Toast.show(Lang.tr("That platform isn't available right now."));
+            return;
         }
+        if (page.pageStack && page.pageStack.depth > 1) page.closeFeed();
+        Nav.goToTab(0);
     }
     // Own instance: the shell's picker is an id in Main.qml, which a pushed page can't reach.
     PostCommunityPicker { id: feedPostPicker }
@@ -822,7 +948,7 @@ Page {
         id: emptyStateRefetch
         interval: 700
         repeat: false
-        onTriggered: page.refresh()
+        onTriggered: page.refresh(true)
     }
     EmptyState {
         anchors.fill: list

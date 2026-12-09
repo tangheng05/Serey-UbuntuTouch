@@ -12,8 +12,16 @@ Item {
     property string source: ""
     property real radius: Style.thumbRadius
     property int decodeWidth: units.gu(45)
+    // 0 = width-only decode
+    property int decodeHeight: 0
+    // Sharper downscale
+    property bool mipmap: false
     property bool autoTransform: false      // honour EXIF orientation
+    // Height/width of loaded image, 0 until ready
+    readonly property real sourceAspect: loader.status === Image.Ready && loader.implicitWidth > 0
+        ? loader.implicitHeight / loader.implicitWidth : 0
 
+    readonly property bool loading: loader.status === Image.Loading
     readonly property int _maxRetries: 3
     property int _attempt: 0
     // Retry needs a new URL string or Qt hands back the cached failure.
@@ -39,14 +47,16 @@ Item {
     Timer {
         id: retryTimer
         interval: 3000 * (root._attempt + 1)
-        onTriggered: root._attempt++
+        // Offline it would only fail again, and burning the retries left cards blank for good.
+        onTriggered: if (Net.online) root._attempt++
     }
 
     // Back online is the likeliest reason a retry will now succeed; don't wait out the timer.
+    // Not capped by _maxRetries: a long outage may have used them up.
     Connections {
         target: Net
         function onOnlineChanged() {
-            if (Net.online && loader.status === Image.Error && root._attempt < root._maxRetries) {
+            if (Net.online && loader.status === Image.Error) {
                 retryTimer.stop();
                 root._attempt++;
             }
@@ -68,6 +78,8 @@ Item {
         autoTransform: root.autoTransform
         // Snap the decode size to a breakpoint instead of tracking width, which re-rasterized on every resize.
         sourceSize.width: root.decodeWidth
+        sourceSize.height: root.decodeHeight
+        mipmap: root.mipmap
         visible: false
         onStatusChanged: root._sync()
         // A cached image goes Ready inside the assignment, with no status change
@@ -82,6 +94,8 @@ Item {
         asynchronous: true
         autoTransform: root.autoTransform
         sourceSize.width: loader.sourceSize.width
+        sourceSize.height: loader.sourceSize.height
+        mipmap: root.mipmap
         visible: false
         // Fade the stale frame fully out; a dimmed ghost read as the wrong thumbnail
         readonly property bool transitioning: loader.status === Image.Loading && status === Image.Ready

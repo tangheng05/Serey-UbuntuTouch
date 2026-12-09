@@ -7,6 +7,7 @@ import "../Session"
 import "../services/VoteService.js" as VoteService
 import "../services/PostService.js" as PostService
 import "../services/HiddenPosts.js" as HiddenPosts
+import "../services/Notes.js" as Notes
 
 Item {
     id: root
@@ -14,6 +15,20 @@ Item {
     property var post: ({})
     // Guard: the delegate may rebind `post` to undefined while the model is cleared/recycled; `p` is always a safe object to read from.
     readonly property var p: post ? post : ({})
+    readonly property bool isNote: !!p.isNote
+    // Attached video, else YouTube link in text
+    readonly property string noteVideoUrl: {
+        if (!isNote) return "";
+        if (p.noteVideo) return p.noteVideo;
+        var hit = Notes.findYouTube(p.noteText || "");
+        return hit ? hit.url : "";
+    }
+    // Note photo, else YouTube thumb
+    readonly property string noteMedia: isNote ? (p.thumbnail || Notes.videoThumb(noteVideoUrl)) : ""
+    // Note content aligned with title
+    readonly property real noteIndent: Style.spacingM
+    // Note text + media alignment
+    readonly property string noteAlign: isNote ? (p.mediaAlign || "left") : "left"
 
     readonly property bool isOwnPost: Session.isLoggedIn && (p.author || "") !== "" && p.author === Session.username
     readonly property bool isSaved: (SavedPosts.rev, SavedPosts.isSaved(p.permlink || ""))
@@ -82,6 +97,7 @@ Item {
         } else {
             items.push({ icon: "close", label: Lang.tr("Hide this post"), action: "hide" });
             items.push({ icon: "dialog-warning-symbolic", label: Lang.tr("Report post"), action: "report" });
+            items.push({ icon: "edit-copy", label: Lang.tr("Report copyright"), action: "copyright" });
         }
         return items;
     }
@@ -97,6 +113,7 @@ Item {
             PostActions.hideRequested(root.p.author || "", root.p.permlink || "");
         }
         else if (action === "report") PostActions.open(root.p, "blog", 1);
+        else if (action === "copyright") Nav.reportCopyright(root.p, "blog");
     }
 
     // cardMenu reparents onto the window while open, so force-close it before recycling
@@ -149,6 +166,13 @@ Item {
             cardVoteBar.votes = p.votes || 0;
             cardVoteBar.payout = p.payout || "";
         }
+    }
+
+    // Note tint
+    Rectangle {
+        anchors.fill: parent
+        visible: root.isNote
+        color: Style.noteCard
     }
 
     Column {
@@ -228,6 +252,18 @@ Item {
                         font.pixelSize: Style.fontXSmall
                         color: Style.textSecondary
                     }
+                    // Notes: platform here, no cover tag
+                    Label {
+                        visible: root.isNote && (p.community || "") !== ""
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "· " + (p.community || "")
+                        width: Math.min(implicitWidth, units.gu(20))
+                        elide: Text.ElideRight
+                        font.pixelSize: Style.fontXSmall
+                        font.family: Style.fontFor(text)
+                        color: Style.textSecondary
+                        MouseArea { anchors.fill: parent; onClicked: root.openPlatform() }
+                    }
                 }
             }
 
@@ -248,6 +284,28 @@ Item {
                     font.pixelSize: Style.fontXSmall
                     font.weight: Font.DemiBold
                     color: Style.textSecondary
+                }
+            }
+
+            // Note tag
+            Rectangle {
+                visible: root.isNote
+                Layout.preferredWidth: noteTagLabel.width + Style.spacingM
+                Layout.preferredHeight: units.gu(2.6)
+                Layout.alignment: Qt.AlignVCenter
+                radius: Style.pillRadius
+                color: "transparent"
+                border.width: units.dp(1)
+                border.color: Style.positive
+
+                Label {
+                    id: noteTagLabel
+                    anchors.centerIn: parent
+                    text: Lang.tr("Note")
+                    font.pixelSize: Style.fontXSmall
+                    font.weight: Font.DemiBold
+                    font.family: Style.fontFor(text)
+                    color: Style.positive
                 }
             }
 
@@ -290,98 +348,91 @@ Item {
             MouseArea { anchors.fill: parent; onClicked: root.clicked(); onPressAndHold: root.moreClicked() }
         }
 
+        // Note body
+        Label {
+            visible: root.isNote
+            width: parent.width - root.noteIndent - Style.spacingM
+            x: root.noteIndent
+            // URLs tappable
+            text: Notes.linkifyPlain(p.noteText || "", Style.brand)
+            textFormat: Text.StyledText
+            font.pixelSize: Style.fontMedium
+            font.family: Style.fontFor(p.noteText || "")
+            color: Style.textPrimary
+            horizontalAlignment: root.noteAlign === "center" ? Text.AlignHCenter
+                               : root.noteAlign === "right" ? Text.AlignRight : Text.AlignLeft
+            wrapMode: Text.Wrap
+            maximumLineCount: 10
+            elide: Text.ElideRight
+            onLinkActivated: Qt.openUrlExternally(link)
+            // Behind text: link taps win
+            MouseArea { z: -1; anchors.fill: parent; onClicked: root.clicked(); onPressAndHold: root.moreClicked() }
+        }
+
         Item { width: 1; height: Style.spacingS }
 
         Item {
             id: cover
             readonly property bool isPlaceholder: (p.thumbnail || "") === ""
-            width: parent.width - Style.spacingM * 2
-            x: Style.spacingM
-            height: width * 0.56
+            // Text-only note: no cover
+            visible: !root.isNote || root.noteMedia !== "" || Notes.isDirectVideo(root.noteVideoUrl)
+            // Note: capped like web (360px), aligned
+            readonly property real fullWidth: parent.width - Style.spacingM * 2
+            width: root.isNote ? Math.min(fullWidth, units.gu(45)) : fullWidth
+            x: Style.spacingM + (!root.isNote ? 0
+                : root.noteAlign === "center" ? (fullWidth - width) / 2
+                : root.noteAlign === "right" ? fullWidth - width : 0)
+            // Note photo: own aspect, clamped
+            height: !visible ? 0
+                : (root.isNote && (p.thumbnail || "") !== "")
+                    ? width * (coverThumb.sourceAspect > 0 ? Math.max(0.56, Math.min(coverThumb.sourceAspect, 0.75)) : 0.75)
+                    : width * 0.56
+
+            // Uploaded clip, no poster
+            Rectangle {
+                anchors.fill: parent
+                visible: root.isNote && root.noteMedia === ""
+                radius: Style.thumbRadius
+                color: "black"
+            }
 
             RoundedThumb {
+                id: coverThumb
                 anchors.fill: parent
+                visible: !root.isNote || root.noteMedia !== ""
                 // A post with no picture falls back to the same Serey banner the web
                 // serves (public/thumbnails/thumbnail.png), so a card is never blank.
-                source: cover.isPlaceholder ? Qt.resolvedUrl("../../assets/thumbnail-fallback.png")
-                                            : p.thumbnail
+                source: root.isNote ? root.noteMedia
+                        : cover.isPlaceholder ? Qt.resolvedUrl("../../assets/thumbnail-fallback.png")
+                                              : p.thumbnail
                 autoTransform: true
                 decodeWidth: root.width > units.gu(70) ? units.gu(90) : units.gu(45)
             }
 
+            // Note video marker
+            Rectangle {
+                visible: root.isNote && !p.thumbnail && root.noteVideoUrl !== ""
+                anchors.centerIn: parent
+                width: units.gu(6); height: width
+                radius: width / 2
+                color: Qt.rgba(0, 0, 0, 0.55)
+                Icon {
+                    anchors.centerIn: parent
+                    width: units.gu(3); height: width
+                    name: "media-playback-start"
+                    color: "white"
+                }
+            }
+
             // Category + platform tags, top-right
-            Row {
+            PostCornerTags {
                 id: cornerTags
+                visible: !root.isNote
                 // Above the thumbnail's MouseArea
                 z: 1
                 anchors { top: parent.top; right: parent.right; topMargin: Style.spacingS; rightMargin: Style.spacingS }
-                spacing: Style.spacingXs
-
-                Rectangle {
-                    id: catTag
-                    // categories is ListModel-wrapped here; use the mapper's scalar copy instead.
-                    visible: (p.primaryCategory || "") !== ""
-                    width: catLabel.width + Style.spacingM
-                    height: units.gu(3)
-                    radius: Style.pillRadius
-                    color: Style.accentRed
-                    Label {
-                        id: catLabel
-                        anchors.centerIn: parent
-                        text: p.primaryCategory || ""
-                        font.pixelSize: Style.fontSmall
-                        font.weight: Font.DemiBold
-                        color: Style.textOnBrand
-                    }
-                }
-
-                // Platform tag
-                Rectangle {
-                    id: platformTag
-                    readonly property var communityInfo: p.communityId > 0 ? Config.communityInfoFor(p.communityId) : null
-                    // Global uses the bundled globe icon
-                    readonly property string iconUrl: {
-                        if (!platformTag.communityInfo) return "";
-                        if (platformTag.communityInfo.dns === Config.sources[0].dns)
-                            return Config.communityIcon(platformTag.communityInfo.dns);
-                        return platformTag.communityInfo.icon || "";
-                    }
-                    visible: (p.community || "") !== ""
-                    width: platformRow.width + Style.spacingM
-                    height: units.gu(3)
-                    radius: Style.pillRadius
-                    color: "black"
-
-                    Row {
-                        id: platformRow
-                        anchors.centerIn: parent
-                        spacing: units.dp(4)
-
-                        Item {
-                            visible: platformTag.iconUrl !== ""
-                            anchors.verticalCenter: parent.verticalCenter
-                            width: visible ? units.gu(1.8) : 0
-                            height: units.gu(1.8)
-                            CircleImage {
-                                anchors.fill: parent
-                                source: platformTag.iconUrl
-                                fillMode: Image.PreserveAspectFit
-                            }
-                        }
-                        Label {
-                            anchors.verticalCenter: parent.verticalCenter
-                            width: Math.min(implicitWidth, units.gu(16))
-                            elide: Text.ElideRight
-                            text: p.community || ""
-                            font.pixelSize: Style.fontSmall
-                            font.weight: Font.DemiBold
-                            font.family: Style.fontFor(text)
-                            color: "white"
-                        }
-                    }
-                    // Own tap target
-                    MouseArea { anchors.fill: parent; onClicked: root.openPlatform() }
-                }
+                post: root.p
+                onPlatformClicked: root.openPlatform()
             }
 
             MouseArea { anchors.fill: parent; onClicked: root.clicked(); onPressAndHold: root.moreClicked() }
@@ -400,6 +451,8 @@ Item {
             permlink: p.permlink || ""
             voteType: "post"
             onChain: p.postToBlockchain !== false
+            // Owner-only AI mark
+            showAi: (Config.ownedCommunityIdSet, Config.showAiBadge(root.p))
             createdAt: p.date || ""
             votes: p.votes || 0
             // Rebuilt from voterStr scalar: dynamicRoles ListModel stringifies string arrays as garbage

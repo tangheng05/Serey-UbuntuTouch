@@ -1,6 +1,7 @@
 import QtQuick 2.7
 import Lomiri.Components 1.3
 import Lomiri.Components.Themes 1.3
+import QtQuick.Window 2.2
 // Lomiri.Notifications/Ubuntu.PushNotifications exist only on-device, so they're created dynamically to keep desktop builds alive.
 import "Theme"
 import "Session"
@@ -9,7 +10,9 @@ import "services/CommunityService.js" as CommunityService
 import "services/Flags.js" as Flags
 import "services/GeoService.js" as GeoService
 import "services/AccountService.js" as AccountService
+import Serey.FileUtils 1.0 as FileUtils
 import "services/Http.js" as Http
+import "services/ErrorReporter.js" as ErrorReporter
 import "services/NotificationService.js" as NotificationService
 import "services/BlockedUsers.js" as BlockedUsers
 import "services/PaymentService.js" as PaymentService
@@ -18,6 +21,8 @@ import "services/VideoService.js" as VideoService
 import "services/PlatformService.js" as PlatformService
 import "services/CustomMenuService.js" as CustomMenuService
 import "services/HomepageService.js" as HomepageService
+import "services/PodcastService.js" as PodcastService
+import "services/NavPerf.js" as NavPerf
 
 MainView {
     id: root
@@ -70,6 +75,12 @@ MainView {
     }
 
     // Tabs are created lazily on first visit; launching all four at once made the Homepage web view janky on low-end devices.
+    // podcast list takes ~8s when the server cache is cold; fetch it before the tab is opened
+    Timer {
+        interval: 4000
+        running: true
+        onTriggered: root._ensureTab(3)
+    }
     function _ensureTab(tab) {
         if (tab === 0 && homeStack.depth === 0)
             homeStack.push(Qt.resolvedUrl("pages/HomepagePage.qml"));
@@ -77,8 +88,39 @@ MainView {
             newsStack.push(Qt.resolvedUrl("pages/NewsPage.qml"));
         else if (tab === 2 && videoStack.depth === 0)
             videoStack.push(Qt.resolvedUrl("pages/VideoPage.qml"));
-        else if (tab === 3 && settingsStack.depth === 0)
+        else if (tab === 3 && podcastStack.depth === 0)
+            podcastStack.push(Qt.resolvedUrl("pages/PodcastPage.qml"));
+        else if (tab === 4 && settingsStack.depth === 0)
             settingsStack.push(Qt.resolvedUrl("pages/SettingsPage.qml"));
+    }
+    function openFeed() {
+        NavPerf.mark("feedOpen");
+        NavPerf.log("open My Feed (tab " + root.currentTab + ", window " + Math.round(root.width) + "px)");
+        root.activeStack.pushMaster(Qt.resolvedUrl("pages/FeedPage.qml"));
+    }
+
+    // Temp: scripted wide-window My Feed round trips so [navperf] runs are comparable
+    Timer {
+        id: navPerfAuto
+        property int step: 0
+        running: Config.debugNavPerfAuto && Session.isLoggedIn
+        interval: step === 0 ? 2000 : 9000
+        repeat: true
+        onTriggered: {
+            if (step === 0) {
+                root.Window.window.width = units.gu(170);
+                root.Window.window.height = units.gu(100);
+            } else if (step > 6) {
+                NavPerf.log("auto run done");
+                stop();
+                return;
+            } else if (step % 2 === 1) {
+                if (root.currentTab === 0 && !root.feedPageOpen) root.openFeed();
+            } else if (root.feedPageOpen) {
+                homeStack.rootPage.closeFeed();
+            }
+            step++;
+        }
     }
     NumberAnimation { id: tabFadeIn; target: body; property: "opacity"; from: 0; to: 1; duration: 200; easing.type: Easing.OutQuad }
 
@@ -86,13 +128,15 @@ MainView {
     property int activeDepth: currentTab === 0 ? homeStack.depth
                             : currentTab === 1 ? newsStack.depth
                             : currentTab === 2 ? videoStack.depth
+                            : currentTab === 3 ? podcastStack.depth
                             : settingsStack.depth
     property int activeColumns: currentTab === 0 ? homeStack.columns
                               : currentTab === 1 ? newsStack.columns
                               : currentTab === 2 ? videoStack.columns
+                              : currentTab === 3 ? podcastStack.columns
                               : settingsStack.columns
     function _stackForTab(tab) {
-        return tab === 0 ? homeStack : tab === 1 ? newsStack : tab === 2 ? videoStack : settingsStack;
+        return tab === 0 ? homeStack : tab === 1 ? newsStack : tab === 2 ? videoStack : tab === 3 ? podcastStack : settingsStack;
     }
     // Offline shortcut to what's on the device; opens on whichever tab asked for it.
     function openLibrary() {
@@ -105,6 +149,7 @@ MainView {
     readonly property var activeStack: currentTab === 0 ? homeStack
                                      : currentTab === 1 ? newsStack
                                      : currentTab === 2 ? videoStack
+                                     : currentTab === 3 ? podcastStack
                                      : settingsStack
     // My Feed draws the same iconFeed logo in its own header, and in split mode
     // this header stays up, so the shortcut showed the logo twice and pointed at
@@ -116,24 +161,42 @@ MainView {
         return !!(p && p.isFeedPage);
     }
     // Hide shell header while Feed page is open
-    readonly property bool showHeader: (activeColumns > 1 || activeDepth <= 1) && currentTab !== 3 && !feedPageOpen
+    readonly property bool showHeader: (activeColumns > 1 || activeDepth <= 1) && currentTab !== 4 && !feedPageOpen
     // Wide windows keep the rail inside pushed pages too: it's app chrome there.
     // Feed page hides the nav bar / side rail so it's an edge-to-edge surface
     readonly property bool showNavBar: !root.feedPageOpen && (root.wideMode || activeColumns > 1 || activeDepth <= 1)
 
     // Nav tabs hidden for the current platform (custom_menu.is_hidden)
     property var navVisibility: ({})
+    // The web's own PODCAST menu row: -1 none, 0 hidden, 1 shown
+    property int podcastMenuVisible: -1
     function _loadNavVisibility() {
+        root.podcastMenuVisible = -1
         CustomMenuService.listByWebsiteAndCommunity(Config.baseUrl,
             { community_id: Config.communityId }, Session.token,
             function (rows) {
-                var vis = {}
-                for (var i = 0; i < rows.length; i++)
+                var vis = {}, podcast = -1
+                for (var i = 0; i < rows.length; i++) {
                     if (rows[i].key) vis[rows[i].key] = !!rows[i].is_hidden
+                    if (rows[i].key === "PODCAST") podcast = rows[i].is_hidden ? 0 : 1
+                }
                 root.navVisibility = vis
+                root.podcastMenuVisible = podcast
                 root._redirectIfCurrentTabHidden()
             },
             function () { root.navVisibility = {} /* non-fatal: every tab defaults to visible */ })
+    }
+    // Platforms with no menu rows fall back to web defaults, so episodes decide. -1 until resolved.
+    property int podcastAvailable: -1
+    function _loadPodcastAvailability() {
+        root.podcastAvailable = -1
+        var id = Config.communityId
+        if (id <= 0 || Config.topLevelCommunityIds[id]) return
+        PodcastService.hasEpisodes(Config.baseUrl, id, function (has) {
+            if (id !== Config.communityId) return
+            root.podcastAvailable = has ? 1 : 0
+            root._redirectIfCurrentTabHidden()
+        }, function () {})
     }
     // Does the selected community have a homepage of its own? -1 until resolved.
     // Drives the Homepage tab's default: communities that never built one would
@@ -173,7 +236,7 @@ MainView {
                 if (!root._tabHidden(root._tabs[i])) { fallback = i; break }
         if (fallback >= 0 && fallback !== root.currentTab) root.switchTab(fallback)
     }
-    // Only the Homepage tab hides itself while you're on it, and only its stack can
+    // Only Homepage and Podcast hide themselves while you're on them, and only their stacks can
     // strand you on a hidden root. Watching activeDepth instead loops: the redirect
     // moves currentTab, which activeDepth is bound to.
     Connections {
@@ -183,8 +246,14 @@ MainView {
         }
     }
     Connections {
+        target: podcastStack
+        function onDepthChanged() {
+            if (root.currentTab === 3 && podcastStack.depth <= 1) root._redirectIfCurrentTabHidden();
+        }
+    }
+    Connections {
         target: Config
-        function onCommunityIdChanged() { root._loadNavVisibility(); root._loadHomepageAvailability(); }
+        function onCommunityIdChanged() { root._loadNavVisibility(); root._loadHomepageAvailability(); root._loadPodcastAvailability(); }
     }
     Connections {
         target: Nav
@@ -192,8 +261,10 @@ MainView {
     }
 
     Component.onCompleted: {
+        NavPerf.enabled = Config.debugNavPerf;
         root._loadNavVisibility();
         root._loadHomepageAvailability();
+        root._loadPodcastAvailability();
         // Expired tokens caught lazily via 401; only clear if rejected token is still current
         Http.setUnauthorizedHandler(function (tokenUsed) {
             if (!Session.isLoggedIn) return;
@@ -207,6 +278,15 @@ MainView {
         // Lets Net probe while a request is still hanging, instead of learning about a dead
         // network only when that request times out 15s later.
         Http.setPendingHandler(function (count) { Net.pending = count; });
+        // DELETE with JSON body (Qt XHR drops it)
+        Http.setJsonSender(jsonSender);
+        // Drops dead pooled sockets after sleep; see Http.resetConnections().
+        Http.setConnectionResetter(function () { jsonSender.resetConnections(); });
+        // 5xx / broken replies -> Delta Chat alert group (deduped server-side). Off for local dev.
+        Http.setServerErrorHandler(function (err) {
+            if (Config.useLocalDev) return;
+            ErrorReporter.report(Config.baseUrl, Session.token, err, Config.appVersion);
+        });
 
         // Needed immediately: the header pill icons and can-post gates read it.
         _loadCommunities();
@@ -264,6 +344,11 @@ MainView {
                 root._ensureTab(0);
                 if (n.type === "FOLLOW") {
                     homeStack.push(Qt.resolvedUrl("pages/ProfileViewPage.qml"), { username: n.actor });
+                    return;
+                }
+                // Copyright report push -> open reports
+                if (n.type === "COPYRIGHT_REPORT_SUBMITTED") {
+                    homeStack.push(Qt.resolvedUrl("pages/CopyrightReportsPage.qml"), { filterIndex: 1 });
                     return;
                 }
                 var info = n.information || {};
@@ -355,7 +440,8 @@ MainView {
                     var c = list[i];
                     if (!c.dns || baseDns[c.dns]) continue;
                     if ((c.country || "").toLowerCase() === "cambodia") continue;
-                    if (c.childCount <= 0) continue;   // hide countries with no communities yet
+                    // No real community yet (only its own anonymous one): not worth a row
+                    if (c.childCount <= 0) continue;
                     var flag = Flags.flagUrl(c.title);
                     if (flag) icons[c.dns] = flag;   // override generic logo with the flag
                     extra.push({ name: c.title, id: c.id, dns: c.dns, icon: flag || c.icon || "" });
@@ -421,6 +507,13 @@ MainView {
             },
             function (result) { /* stored by FeedCache; the page reads it */ },
             function (err) { /* offline: the page will show its own error */ });
+
+        // The Global list is built from ~120 per-community calls on the web server (~8s cold), so warm it early
+        var podcastAgg = Config.communityId <= 0 || !!Config.topLevelCommunityIds[Config.communityId];
+        FeedCache.request(FeedCache.podcastKey(Config.communityId),
+            function (ok, err) { return PodcastService.listFor(Config.baseUrl, Config.communityId, podcastAgg, ok, err); },
+            function (result) { /* stored by FeedCache; the page reads it */ },
+            function (err) { /* the page will show its own error */ });
 
         FeedCache.request(FeedCache.videoKey(Config.communityId),
             function (ok, err) {
@@ -666,8 +759,8 @@ MainView {
         }
         // Buy-plan -> create-platform funnel; wizard re-checks the now-active subscription
         function onCreatePlatform() {
-            root.currentTab = 3;
-            root._ensureTab(3);
+            root.currentTab = 4;
+            root._ensureTab(4);
             while (settingsStack.depth > 1)
                 settingsStack.pop();
             settingsStack.push(Qt.resolvedUrl("pages/CreatePlatformPage.qml"));
@@ -705,9 +798,36 @@ MainView {
                 allowSidePanel: false
             });
         }
+        // mini app podcast: episode on active stack, else Podcast tab
+        function onOpenPodcast(episodeId) {
+            var cid = Config.communityId;
+            var key = FeedCache.podcastKey(cid);
+            var toTab = function () { root.currentTab = 3; root._ensureTab(3); };
+            var show = function (rows) {
+                var ep = null;
+                for (var i = 0; i < rows.length && !ep; i++)
+                    if (String(rows[i].id) === episodeId) ep = rows[i];
+                if (!ep || !root.activeStack) return false;
+                // Global queue skips Cambodia, like the Podcast tab
+                var queue = cid > 0 ? rows : rows.filter(function (e) { return !Config.hiddenCommunityIds[String(e.communityId)]; });
+                root.activeStack.push(Qt.resolvedUrl("pages/PodcastEpisodePage.qml"), { episode: ep, queue: queue });
+                return true;
+            };
+            if (!episodeId) { toTab(); return; }
+            if (show(FeedCache.peek(key) || [])) return;
+            var agg = cid <= 0 || !!Config.topLevelCommunityIds[cid];
+            FeedCache.request(key,
+                function (ok, err) { return PodcastService.listFor(Config.baseUrl, cid, agg, ok, err); },
+                function (rows) { if (!show(rows || [])) toTab(); },
+                function () { toTab(); });
+        }
         function onEditCaption(post) {
             var stack = root.activeStack;
             if (stack) stack.push(Qt.resolvedUrl("pages/EditCaptionPage.qml"), { post: post });
+        }
+        function onReportCopyright(post, kind) {
+            var stack = root.activeStack;
+            if (stack) stack.push(Qt.resolvedUrl("pages/ReportCopyrightPage.qml"), { post: post, kind: kind });
         }
         // Invite link opened in-app: redeem it natively on the Homepage tab.
         function onRedeemInvite(code) {
@@ -732,17 +852,31 @@ MainView {
             visible: Session.isLoggedIn && !root.feedPageOpen
             anchors.centerIn: parent
             // Tap target fills header height for comfort; icon keeps smaller visual size
-            width: units.gu(6)
-            height: width
+            width: feedRow.width + units.gu(2)
+            height: units.gu(6)
             // Destination, not a detail: it takes the leading column and opens posts beside itself.
-            onClicked: root.activeStack.pushMaster(Qt.resolvedUrl("pages/FeedPage.qml"))
-            Image {
+            onClicked: root.openFeed()
+            // Logo + label, same as the My Feed page title
+            Row {
+                id: feedRow
                 anchors.centerIn: parent
-                width: root.wideMode ? units.gu(4.5) : units.gu(3.5)
-                height: width
-                source: Qt.resolvedUrl("../assets/iconFeed.png")
-                fillMode: Image.PreserveAspectFit
-                asynchronous: true
+                spacing: Style.spacingS
+                Image {
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: root.wideMode ? units.gu(4.5) : units.gu(3.5)
+                    height: width
+                    source: Qt.resolvedUrl("../assets/iconFeed.png")
+                    fillMode: Image.PreserveAspectFit
+                    asynchronous: true
+                }
+                Label {
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: Lang.tr("My Feed")
+                    font.pixelSize: Style.fontMedium
+                    font.weight: Font.DemiBold
+                    font.family: Style.fontFor(text)
+                    color: Style.textPrimary
+                }
             }
             KeyTapArea { onActivated: feedBtn.clicked() }
         }
@@ -827,6 +961,32 @@ MainView {
                 }
                 KeyTapArea { onActivated: uploadBtn.clicked() }
             }
+
+            // owner adds an episode
+            AbstractButton {
+                id: podcastAddBtn
+                visible: Session.isLoggedIn && root.currentTab === 3 && Config.isOwnerCurrent
+                         && !Config.topLevelCommunityIds[Config.communityId]
+                anchors.verticalCenter: parent.verticalCenter
+                width: root.wideMode ? units.gu(4.2) : units.gu(3.2)
+                height: width
+                onClicked: if (podcastStack.rootPage && podcastStack.rootPage.compose) podcastStack.rootPage.compose()
+                Rectangle {
+                    anchors.fill: parent
+                    radius: units.gu(0.8)
+                    color: "transparent"
+                    border.width: units.dp(1.5)
+                    border.color: Style.brand
+                }
+                Icon {
+                    anchors.centerIn: parent
+                    width: root.wideMode ? units.gu(3) : units.gu(2.2)
+                    height: width
+                    name: "add"
+                    color: Style.brand
+                }
+                KeyTapArea { onActivated: podcastAddBtn.clicked() }
+            }
         }
     }
 
@@ -837,7 +997,7 @@ MainView {
             left: root.wideMode ? sideNavBar.right : parent.left
             right: parent.right
             top: appHeader.bottom
-            bottom: (root.showNavBar && !root.wideMode) ? navBar.top : parent.bottom
+            bottom: miniBar.top
         }
 
         AdaptiveStack {
@@ -848,7 +1008,7 @@ MainView {
             visible: root.currentTab === 0
             Component.onCompleted: push(Qt.resolvedUrl("pages/HomepagePage.qml"))
         }
-        // News/Video/Settings are filled lazily by _ensureTab() on first visit.
+        // News/Video/Podcast/Settings are filled lazily by _ensureTab() on first visit.
         AdaptiveStack {
             id: newsStack
             emptyDetailIconName: "stock_note"
@@ -864,15 +1024,22 @@ MainView {
             visible: root.currentTab === 2
         }
         AdaptiveStack {
+            id: podcastStack
+            emptyDetailIconName: "audio-input-microphone-symbolic"
+            emptyDetailMessage: Lang.tr("Select an episode to listen")
+            anchors.fill: parent
+            visible: root.currentTab === 3
+        }
+        AdaptiveStack {
             id: settingsStack
             emptyDetailIconName: "settings"
             emptyDetailMessage: Lang.tr("Select a setting")
             anchors { top: parent.top; bottom: parent.bottom; left: parent.left; right: accountPanelDivider.visible ? accountPanelDivider.left : parent.right }
-            visible: root.currentTab === 3
+            visible: root.currentTab === 4
         }
 
         // Desktop-only (not tablet)
-        readonly property bool _showAccountPanel: root.currentTab === 3 && root.desktopMode
+        readonly property bool _showAccountPanel: root.currentTab === 4 && root.desktopMode
 
         // Draggable splitter (Account status rail)
         readonly property real _minAccountPanelW: units.gu(30)
@@ -923,6 +1090,7 @@ MainView {
     Shortcut { sequence: "Ctrl+2"; enabled: root.showNavBar && !root._tabHidden(root._tabs[1]); onActivated: root.switchTab(1, true) }
     Shortcut { sequence: "Ctrl+3"; enabled: root.showNavBar && !root._tabHidden(root._tabs[2]); onActivated: root.switchTab(2, true) }
     Shortcut { sequence: "Ctrl+4"; enabled: root.showNavBar && !root._tabHidden(root._tabs[3]); onActivated: root.switchTab(3, true) }
+    Shortcut { sequence: "Ctrl+5"; enabled: root.showNavBar && !root._tabHidden(root._tabs[4]); onActivated: root.switchTab(4, true) }
 
     // Ctrl+Tab walks the tabs you can actually see
     function _stepVisibleTab(dir) {
@@ -960,6 +1128,7 @@ MainView {
         var stack = root.currentTab === 0 ? homeStack
                   : root.currentTab === 1 ? newsStack
                   : root.currentTab === 2 ? videoStack
+                  : root.currentTab === 3 ? podcastStack
                   : settingsStack;
         var p = stack.rootPage;
         if (!p) return;
@@ -979,6 +1148,7 @@ MainView {
         { label: Lang.tr("Homepage"), icon: "home",       key: "homepage" },
         { label: Lang.tr("News"),     icon: "stock_note", key: "blog" },
         { label: Lang.tr("Video"),    icon: "camcorder",  key: "video" },
+        { label: Lang.tr("Podcast"),  icon: "audio-input-microphone-symbolic", key: "podcast" },
         { label: Lang.tr("Settings"), icon: "settings" }
     ]
     // Tab indices stay fixed even when hidden
@@ -987,7 +1157,14 @@ MainView {
         // An explicit custom_menu row is the owner's call, either way.
         if (root.navVisibility.hasOwnProperty(t.key)) return !!root.navVisibility[t.key];
         // No row: Homepage is hidden unless this community actually built one.
-        return t.key === "homepage" && root.homepageAvailable === 0;
+        if (t.key === "homepage") return root.homepageAvailable === 0;
+        // Podcast: Global and countries always; a platform follows its web menu row, else whether it has episodes.
+        if (t.key === "podcast") {
+            if (Config.communityId <= 0 || Config.topLevelCommunityIds[Config.communityId]) return false;
+            if (root.podcastMenuVisible >= 0) return root.podcastMenuVisible === 0;
+            return root.podcastAvailable === 0;
+        }
+        return false;
     }
     readonly property int _visibleTabCount: {
         var n = 0;
@@ -1044,6 +1221,79 @@ MainView {
                 }
             }
         }
+    }
+
+    PodcastMiniBar {
+        id: miniBar
+        anchors {
+            left: root.wideMode ? sideNavBar.right : parent.left
+            right: parent.right
+            bottom: (root.showNavBar && !root.wideMode) ? navBar.top : parent.bottom
+        }
+        visible: Player.current !== null && !Player.pageOpen
+        height: visible ? units.gu(7) : 0
+        onOpened: root.openPodcastPlayer()
+    }
+    // podcast web (youtube, video files) + native .mov views; live here so they keep playing off the page
+    // off-screen at stage size: hidden or resized, youtube throttles and re-buffers
+    Item { id: ytHome; x: -width - units.gu(2); width: units.gu(45); height: width * 9 / 16 }
+    Connections {
+        target: Player
+        function onStageChanged() { if (Player.stage) { ytHome.width = Player.stage.width; ytHome.height = Player.stage.height; } }
+    }
+    // visible 2px spot under everything: a hidden VideoOutput may stall the stream
+    Item { id: vidHome; width: 2; height: 2; z: -1 }
+    Loader {
+        id: ytHost
+        parent: Player.ytMode && Player.stage ? Player.stage : ytHome
+        anchors.fill: parent
+        active: Player.ytMode
+        sourceComponent: VideoWebView {
+            // youtube in its wrapper; video files and downloads in a plain <video>, which honours speed
+            wrap: !Player.webFile
+            directVideo: Player.webFile
+            controls: false
+            reportState: true
+            keepVisible: true
+            keepPlaying: true
+            noCache: true
+            embedUrl: Player.webUrl
+            onReadyChanged: { console.log("[pod] yt ready=" + ready + " pos=" + position); Player._webReady(); }
+            onMediaErrorChanged: Player._webError()
+            onEndedChanged: if (ended) Player._ended()
+            // shortcut: debug logs for the back jump, remove once fixed
+            onPausedChanged: {
+                console.log("[pod] yt paused=" + paused + " pos=" + position + " stage=" + !!Player.stage);
+                // off the page youtube pauses itself; keep it going
+                if (paused && ready && !ended && !Player.stage && !Player.ytUserPaused) Qt.callLater(play);
+            }
+            onPositionChanged: { if (Math.abs(position - _lastPos) > 2500) console.log("[pod] yt jump " + _lastPos + " -> " + position + " stage=" + !!Player.stage); _lastPos = position; }
+            property real _lastPos: 0
+        }
+        onItemChanged: Player.yt = item
+        onParentChanged: console.log("[pod] yt moved, stage=" + !!Player.stage + " pos=" + (item ? item.position : -1))
+    }
+    Loader {
+        id: vidHost
+        parent: Player.vidMode && Player.stage ? Player.stage : vidHome
+        anchors.fill: parent
+        // async: building it on the tap froze the page
+        asynchronous: true
+        active: Player.vidWarm
+        sourceComponent: VideoNativePlayer {
+            onFailed: if (Player.vidMode) Player.error = Lang.tr("Couldn't play this episode.")
+        }
+        onItemChanged: Player.vid = item
+        // gstreamer needs a free main thread for the surface
+        onLoaded: Qt.callLater(Player._feedVid)
+    }
+    function openPodcastPlayer() {
+        if (!Player.current) return;
+        root.switchTab(3);
+        root._ensureTab(3);
+        while (podcastStack.depth > 1) podcastStack.pop();
+        podcastStack.push(Qt.resolvedUrl("pages/PodcastEpisodePage.qml"),
+                          { episode: Player.current, queue: Player.queue });
     }
 
     // Side navigation: full-height vertical rail (convergence, not scaling); icon-only on tablet
@@ -1116,9 +1366,13 @@ MainView {
 
     CommunityPicker { id: communityPicker; anchorItem: appHeader.communityButton }
     PostCommunityPicker { id: postCommunityPicker }
+    FileUtils.JsonRequest { id: jsonSender }
     PostActionSheet { }
     ShareSheet { }
     PaymentSheet { }
     StripeCheckoutSheet { }
+    NoCookieNotice { }
+    RateUsNotice { }
     Toaster { }
+    KeyboardDismisser { }
 }

@@ -1,4 +1,5 @@
 .pragma library
+.import "Http.js" as Http
 
 function _ascii(str) {
     // Latin-1 bytes for the multipart envelope (header text is ASCII only).
@@ -79,10 +80,11 @@ function uploadImageData(uploadUrl, secret, dataUrl, onOk, onErr) {
     _post(uploadUrl, secret, { mime: "image/jpeg", ext: "jpg" }, bytes, onOk, onErr);
 }
 
-// Video upload uses tus to storage.serey.io via a scoped per-upload token (like S3 presigned URLs, app never holds the storage master key); CreateVideoPage's C++ FileChunkReader streams 25 MB slices from disk so RAM stays constant, since a whole-file XHR read previously OOM-crashed phones on large uploads.
+// Video upload uses tus to storage.serey.io via a scoped per-upload token (like S3 presigned URLs, app never holds the storage master key); CreateVideoPage's C++ FileChunkReader streams 5 MB slices from disk so RAM stays constant, since a whole-file XHR read previously OOM-crashed phones on large uploads.
 var MAX_VIDEO_BYTES_STREAM = 2 * 1024 * 1024 * 1024;   // server maxSize
 var MAX_VIDEO_BYTES_FALLBACK = 300 * 1024 * 1024;
-var CHUNK_BYTES = 25 * 1024 * 1024;
+// percent only moves per chunk (QML XHR has no upload progress)
+var CHUNK_BYTES = 5 * 1024 * 1024;
 
 // C++ FileChunkReader (Serey.FileUtils 1.0), installed by CreateVideoPage.
 var _fileReader = null;
@@ -94,7 +96,7 @@ function setUploadStore(store) { _uploadStore = store; }
 
 function _saveResume(fingerprint, session) {
     if (_uploadStore) _uploadStore.set(JSON.stringify({
-        f: fingerprint, l: session.uploadUrl, t: session.token, s: session.statusUrl
+        f: fingerprint, l: session.uploadUrl, t: session.token, s: session.statusUrl, a: session.audio ? 1 : 0
     }));
 }
 function _loadResume(fingerprint) {
@@ -102,7 +104,7 @@ function _loadResume(fingerprint) {
     try {
         var rec = JSON.parse(_uploadStore.get() || "null");
         return (rec && rec.f === fingerprint && rec.l && rec.t)
-            ? { uploadUrl: rec.l, token: rec.t, statusUrl: rec.s }
+            ? { uploadUrl: rec.l, token: rec.t, statusUrl: rec.s, audio: !!rec.a }
             : null;
     } catch (e) { return null; }
 }
@@ -121,6 +123,11 @@ function _videoType(fileUrl) {
     if (u.indexOf(".mkv") >= 0)  return { mime: "video/x-matroska", ext: "mkv" };
     if (u.indexOf(".avi") >= 0)  return { mime: "video/x-msvideo", ext: "avi" };
     if (u.indexOf(".mp4") >= 0 || u.indexOf(".m4v") >= 0) return { mime: "video/mp4", ext: "mp4" };
+    // podcast audio
+    if (u.indexOf(".mp3") >= 0)  return { mime: "audio/mpeg", ext: "mp3", audio: true };
+    if (u.indexOf(".m4a") >= 0)  return { mime: "audio/mp4", ext: "m4a", audio: true };
+    if (u.indexOf(".aac") >= 0)  return { mime: "audio/aac", ext: "aac", audio: true };
+    if (u.indexOf(".wav") >= 0)  return { mime: "audio/wav", ext: "wav", audio: true };
     return null;
 }
 
@@ -130,7 +137,7 @@ var _generation = 0;
 function uploadVideo(createUploadUrl, sessionToken, fileUrl, onOk, onErr, onProgress) {
     var type = _videoType(fileUrl);
     if (!type) {
-        onErr({ message: "Unsupported video type. Use mp4, mov, mkv, webm or avi." });
+        onErr({ message: "Unsupported file type. Use mp4, mov, mkv, webm, avi, mp3, m4a, aac or wav." });
         return;
     }
     if (!sessionToken) {
@@ -141,7 +148,7 @@ function uploadVideo(createUploadUrl, sessionToken, fileUrl, onOk, onErr, onProg
     var gen = _generation;
     var progress = onProgress || function () {};
 
-    // Streaming path: read 25 MB slices from disk as each PATCH needs them.
+    // Streaming path: read 5 MB slices from disk as each PATCH needs them.
     if (_fileReader) {
         var size = _fileReader.size(fileUrl);
         if (size <= 0) {
@@ -232,6 +239,7 @@ function _tusCreate(createUploadUrl, sessionToken, type, source, fingerprint, ge
 
 // Asks the Serey web backend (logged-in users only) to create the upload on the storage API and hand back { uploadUrl, token, statusUrl }.
 function _tusStart(createUploadUrl, sessionToken, type, source, fingerprint, gen, onOk, onErr, onProgress) {
+    Http.heartbeat();   // fresh pool if we just woke up
     var xhr = new XMLHttpRequest();
     _active = xhr;
     xhr.open("POST", createUploadUrl);
@@ -249,7 +257,8 @@ function _tusStart(createUploadUrl, sessionToken, type, source, fingerprint, gen
             var session = {
                 uploadUrl: data.uploadUrl,
                 token: data.token,
-                statusUrl: data.statusUrl
+                statusUrl: data.statusUrl,
+                audio: !!type.audio
             };
             _saveResume(fingerprint, session);
             _tusPatch(session, source, 0, 0, gen, onOk, onErr, onProgress);
@@ -264,11 +273,12 @@ function _tusStart(createUploadUrl, sessionToken, type, source, fingerprint, gen
         } else if (xhr.status === 0) {
             onErr({ message: "Network error starting the upload." });
         } else {
+            if (xhr.status >= 500) Http.reportServerError("POST", "/upload/video-start", xhr.status, "");
             onErr({ message: "Couldn't start the upload (" + xhr.status + ")." });
         }
     };
     xhr.send(JSON.stringify({
-        filename: "video." + type.ext,
+        filename: (type.audio ? "audio." : "video.") + type.ext,
         filetype: type.mime,
         size: source.size
     }));
@@ -309,6 +319,7 @@ function _tusPatch(session, source, offset, attempt, gen, onOk, onErr, onProgres
         } else if (xhr.status === 0) {
             onErr({ message: "Network error during upload." });
         } else {
+            if (xhr.status >= 500) Http.reportServerError("PATCH", "/upload/video-chunk", xhr.status, "");
             onErr({ message: "Upload failed (" + xhr.status + ")." });
         }
     };
@@ -359,13 +370,21 @@ function _pollStatus(session, tries, gen, onOk, onErr) {
         catch (e) { /* fall through to retry */ }
         if (job && job.state === "ready" && job.url) {
             onOk(job.url, job);
+        } else if (job && job.state === "rejected") {
+            onErr({ message: job.scan_message || "This file was rejected. Please upload something else." });
         } else if (job && job.state === "failed") {
-            var reasons = {
+            var reasons = session.audio ? {
+                not_a_media_file: "That file isn't playable audio.",
+                no_audio_stream: "That file doesn't contain an audio track.",
+                invalid_duration: "The audio's length couldn't be read or is too long.",
+                metadata_not_stripped: "This file's location data couldn't be removed, so it wasn't published."
+            } : {
                 not_a_video: "That file isn't a playable video.",
                 unsupported_codec: "This video's format isn't supported.",
                 invalid_duration: "The video's length couldn't be read or is too long."
             };
-            onErr({ message: reasons[job.error] || "The server couldn't process this video." });
+            onErr({ message: reasons[job.error] || (session.audio ? "The server couldn't process this audio."
+                                                                    : "The server couldn't process this video.") });
         } else {
             // uploading/queued/processing (or a blip): poll again.
             _delay(STATUS_POLL_MS, function () {
@@ -385,11 +404,11 @@ function _delay(ms, fn) {
 }
 
 // Deletes a video that finished uploading but was never published, via the web backend (the scoped token can't delete); fire-and-forget since an orphaned file is a minor storage cost, not a bug.
-function deleteVideo(deleteUploadUrl, sessionToken, id) {
+function deleteVideo(deleteUploadUrl, sessionToken, id, kind) {
     if (!id) return;
     _clearResume();   // user discarded it; don't resume into a deleted upload
     var xhr = new XMLHttpRequest();
-    xhr.open("DELETE", deleteUploadUrl + "?type=videos&id=" + encodeURIComponent(id));
+    xhr.open("DELETE", deleteUploadUrl + "?type=" + (kind || "videos") + "&id=" + encodeURIComponent(id));
     xhr.setRequestHeader("Authorization", "Bearer " + sessionToken);
     xhr.send();
 }
@@ -407,6 +426,7 @@ function _post(uploadUrl, secret, type, fileBytes, onOk, onErr) {
     body.set(fileBytes, preamble.length);
     body.set(trailer, preamble.length + fileBytes.length);
 
+    Http.heartbeat();   // fresh pool if we just woke up
     var xhr = new XMLHttpRequest();
     _active = xhr;
     xhr.open("POST", uploadUrl);
@@ -424,12 +444,17 @@ function _post(uploadUrl, secret, type, fileBytes, onOk, onErr) {
         }
         var data = null;
         try { data = xhr.responseText ? JSON.parse(xhr.responseText) : null; }
-        catch (e) { onErr({ message: "Upload server returned an invalid response." }); return; }
+        catch (e) {
+            Http.reportServerError("POST", "/upload/image", xhr.status, "");
+            onErr({ message: "Upload server returned an invalid response." });
+            return;
+        }
         var url = data && data.url;
         if (xhr.status >= 200 && xhr.status < 300 && url) {
             onOk(url);
         } else {
             var msg = (data && data.message) ? data.message : "Upload failed (" + xhr.status + ").";
+            if (xhr.status >= 500) Http.reportServerError("POST", "/upload/image", xhr.status, data && data.message);
             onErr({ message: msg });
         }
     };

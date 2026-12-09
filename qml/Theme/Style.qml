@@ -28,6 +28,9 @@ QtObject {
 
     readonly property color surface: dark ? "#111111" : "#FFFFFF"        // Jet / White
     readonly property color card:    dark ? "#1B1B1B" : "#FFFFFF"
+    readonly property color noteCard: dark ? "#211B14" : "#FFFBF5"       // warm note tint (web)
+    readonly property color noteCardBorder: dark ? "#352B1F" : "#F5EBDD"
+    readonly property color noteAccent: dark ? "#FB923C" : "#F97316"     // note hover/orange
     readonly property color navigationBg: dark ? "#161616" : "#FFFFFF"
     readonly property color divider: dark ? "#2E2E2E" : "#E4E4E4"        // neutral Suru hairline
     readonly property color iconBackground: dark ? "#262626" : "#F3F3F3" // pills, chips, avatar bg
@@ -35,6 +38,7 @@ QtObject {
     readonly property color dotInactive: dark ? "#4D4D4D" : "#CECECE"
     readonly property color lightGray: dark ? "#3B3B3B" : "#D3D3D3"      // image placeholder
     readonly property color skeleton: dark ? "#2A2A2A" : "#E0E0E0"       // shimmer base
+    readonly property color skeletonCover: dark ? "#333333" : "#ECECEC"  // image placeholders
     readonly property color toastBg: "#323232"                           // dark chip (both themes)
     readonly property color videoStage: "#000000"                        // video stage (both themes)
 

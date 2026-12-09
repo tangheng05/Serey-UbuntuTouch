@@ -5,6 +5,7 @@ import Lomiri.Components 1.3
 import "../Theme"
 import "../Session"
 import "../components"
+import "../services/Notes.js" as Notes
 import "../services/PostService.js" as PostService
 import "../services/CommentService.js" as CommentService
 import "../services/VoteService.js" as VoteService
@@ -123,6 +124,7 @@ Page {
         } else {
             items.push({ icon: "close", label: Lang.tr("Hide this post"), action: "hide" });
             items.push({ icon: "dialog-warning-symbolic", label: Lang.tr("Report post"), action: "report" });
+            items.push({ icon: "edit-copy", label: Lang.tr("Report copyright"), action: "copyright" });
         }
         return items;
     }
@@ -134,6 +136,7 @@ Page {
         else if (action === "delete") PostActions.open(page.post, "blog", 2);
         else if (action === "hide") page.hidePost();
         else if (action === "report") PostActions.open(page.post, "blog", 1);
+        else if (action === "copyright") Nav.reportCopyright(page.post, "blog");
     }
 
     // Delete/Block reach us only as signals; content is gone, so pop back to feed
@@ -175,7 +178,8 @@ Page {
 
         Label {
             anchors { left: backBtn.right; leftMargin: Style.spacingS; right: headerActions.left; rightMargin: Style.spacingS; verticalCenter: parent.verticalCenter }
-            text: page.postReady ? (page.post.title || (page.isVideoPost() ? Lang.tr("Video") : Lang.tr("Blog"))) : ""
+            text: page.postReady ? (page.post.title || (page.isVideoPost() ? Lang.tr("Video")
+                                                        : page.post.isNote ? Lang.tr("Note") : Lang.tr("Blog"))) : ""
             font.pixelSize: Style.fontLarge
             font.weight: Font.Light
             color: Style.textPrimary
@@ -443,6 +447,8 @@ Page {
     function _loadSummary(force) {
         if (page.summarySkipped) return;
         if (!page.post || !page.post.body) return;
+        // Too short to summarize
+        if (page.post.isNote) return;
         if (page.summaryLoading || (page.summaryRequested && !force)) return;
         page.summaryRequested = true;
         page.summaryMinutes = page._localReadMinutes(page.post.body);
@@ -552,10 +558,16 @@ Page {
         if (page.offlineMode) return;   // offline
         page.loading = true;
         page.errorMsg = "";
+        // Offline the request just stalls (QML XHR ignores its timeout), leaving the skeleton forever.
+        offlineGrace.restart();
+        if (!Net.online) Net.probe();
         PostService.detail(Config.baseUrl, author, permlink, Session.token,
             function (result) {
                 if (!page) return;   // page closed while the fetch was in flight
+                if (page.offlineMode) return;   // already showing the saved copy
+                offlineGrace.stop();
                 page.loading = false;
+                page.errorMsg = "";   // a stalled request can still land after we gave up
                 page.post = result.post;
                 page.comments = result.replies || [];
                 page.commentCount = page._countAll(page.comments);
@@ -585,22 +597,44 @@ Page {
                 }
             },
             function (err) {
-                page.loading = false;
-                // Offline/failed fetch: fall back to a saved copy if we have one
-                if (page.post === null) {
-                    var saved = SavedPosts.get(page.permlink);
-                    if (saved) {
-                        page.post = saved;
-                        page.commentCount = saved.comments || 0;
-                        page._parseBody();
-                        page.errorMsg = "";
-                        // Reading the stored copy IS offline mode: no comments, no related rail
-                        page.offlineMode = true;
-                    } else {
-                        page.errorMsg = err.message;
-                    }
-                }
+                if (!page || !page.loading) return;   // already gave up on it
+                page._loadFailed(err.message);
             });
+    }
+
+    // Offline/failed fetch: fall back to a saved copy if we have one, else the error
+    // (ErrorState turns that into the offline panel while Net is down).
+    function _loadFailed(msg) {
+        offlineGrace.stop();
+        page.loading = false;
+        if (page.post !== null) return;
+        var saved = SavedPosts.get(page.permlink);
+        if (saved) {
+            page.post = saved;
+            page.commentCount = saved.comments || 0;
+            page._parseBody();
+            page.errorMsg = "";
+            // Reading the stored copy IS offline mode: no comments, no related rail
+            page.offlineMode = true;
+        } else {
+            page.errorMsg = msg;
+        }
+    }
+
+    // Give the fetch a few seconds; if we're (still) offline by then, stop waiting on it.
+    Timer {
+        id: offlineGrace
+        interval: 3000
+        onTriggered: if (page.loading && page.post === null && !Net.online)
+                         page._loadFailed(Lang.tr("There is currently no network connection."))
+    }
+    // Net deciding we're offline mid-load is just as final.
+    Connections {
+        target: Net
+        function onOnlineChanged() {
+            if (!Net.online && page.loading && page.post === null)
+                page._loadFailed(Lang.tr("There is currently no network connection."));
+        }
     }
 
     function pushLogin() {
@@ -767,6 +801,8 @@ Page {
 
     // --- Body HTML -> {type: "text"|"image", content} blocks -----------------
     ListModel { id: bodyModel }
+    // Body has own picture -> hide cover
+    property bool bodyHasImage: false
 
     // YouTube only
     function _isEmbeddableVideoUrl(url) {
@@ -801,6 +837,7 @@ Page {
 
     function _parseBody() {
         bodyModel.clear();
+        page.bodyHasImage = false;
         if (!page.post)
             return;
         var html = page.post.body || "";
@@ -849,6 +886,7 @@ Page {
             if (piece.type === "image") {
                 if (seenImages[piece.content]) continue;   // container tag + inner <img> = same src twice
                 seenImages[piece.content] = true;
+                page.bodyHasImage = true;
                 bodyModel.append({ type: "image", content: piece.content, links: "[]" });
             } else if (piece.type === "embed") {
                 bodyModel.append({ type: "embed", content: piece.content, links: "[]" });
@@ -888,6 +926,8 @@ Page {
                 text = text.replace(/(?:<br\/>\s*){3,}/gi, "<br/><br/>");
                 text = text.replace(/^(?:\s|<br\/>)+/i, "");
                 text = text.replace(/(?:\s|<br\/>)+$/i, "");
+                // Note: bare URLs -> links
+                if (page.post.isNote) text = Notes.linkify(text);
                 // No linkAt() API: capture href + visible text so taps can be hit-tested
                 var links = [];
                 var reA = /<a\s+[^>]*href="([^"]*)"[^>]*>([\s\S]*?)<\/a>/gi;
@@ -904,6 +944,36 @@ Page {
                     bodyModel.append({ type: "text", content: text, links: JSON.stringify(links) });
             }
         }
+        page._appendNoteMedia();
+    }
+
+    // Note attachment lives outside body
+    function _appendNoteMedia() {
+        var p = page.post;
+        if (!p || !p.isNote) return;
+        var media = [];
+        // Same rule as articles: body image wins
+        var img = page.bodyHasImage ? "" : (p.coverImage || p.thumbnail || "");
+        if (img) media.push({ type: "noteImage", content: img, links: "[]" });
+        var vid = p.noteVideo || "";
+        // Fallback: YouTube link in text
+        if (!vid) {
+            var hit = Notes.findYouTube(p.noteText || "");
+            vid = hit ? hit.url : "";
+        }
+        if (vid) {
+            if (page._isEmbeddableVideoUrl(vid) || Notes.isDirectVideo(vid)) {
+                media.push({ type: "embed", content: vid, links: "[]" });
+            } else {
+                var safe = vid.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
+                media.push({ type: "text", content: '<a href="' + safe + '">' + safe + '</a>',
+                             links: JSON.stringify([{ href: vid, text: vid }]) });
+            }
+        }
+        // Gap under note text
+        if (media.length > 0 && bodyModel.count > 0)
+            bodyModel.append({ type: "gap", content: "", links: "[]" });
+        for (var i = 0; i < media.length; i++) bodyModel.append(media[i]);
     }
 
     Component.onCompleted: {
@@ -1063,7 +1133,7 @@ Page {
             Item { width: 1; height: Style.spacingS }
 
             Row {
-                visible: page.post && page.post.categories && page.post.categories.length > 0
+                visible: page.post && !page.post.isNote && page.post.categories && page.post.categories.length > 0
                 x: Style.spacingM
                 spacing: Style.spacingXs
 
@@ -1111,6 +1181,7 @@ Page {
             }
 
             Label {
+                visible: !!page.post && !page.post.isNote
                 width: parent.width - Style.spacingM * 2 - Style.wrapSafeMargin
                 anchors.horizontalCenter: parent.horizontalCenter
                 text: page.post ? page.post.title : ""
@@ -1122,6 +1193,7 @@ Page {
             }
 
             ArticleSummary {
+                visible: !!page.post && !page.post.isNote
                 width: parent.width - Style.spacingM * 2
                 anchors.horizontalCenter: parent.horizontalCenter
                 bullets: page.summaryBullets
@@ -1208,7 +1280,8 @@ Page {
 
                     delegate: Loader {
                         width: parent.width
-                        sourceComponent: model.type === "image" ? bodyImageComp
+                        sourceComponent: model.type === "gap" ? bodyGapComp
+                                        : (model.type === "image" || model.type === "noteImage") ? bodyImageComp
                                         : model.type === "embed" ? bodyEmbedComp
                                         : bodyTextComp
 
@@ -1226,7 +1299,9 @@ Page {
                                 VideoWebView {
                                     id: embedPlayer
                                     anchors.fill: parent
-                                    wrap: true
+                                    // Uploaded clip: HTML5 <video>
+                                    directVideo: Notes.isDirectVideo(model.content)
+                                    wrap: !directVideo
                                     embedUrl: model.content
                                     // Reparent only; anchors.fill: parent follows automatically
                                     onFullscreenToggled: {
@@ -1239,38 +1314,56 @@ Page {
                         }
 
                         Component {
+                            id: bodyGapComp
+                            Item { width: parent.width; height: Style.spacingS }
+                        }
+
+                        Component {
                             id: bodyImageComp
                             Item {
                                 width: parent.width
                                 height: bImg.height
 
-                                Rectangle {
-                                    anchors.fill: parent
-                                    radius: Style.thumbRadius
-                                    color: Style.iconBackground
-                                }
-                                Image {
-                                    id: bImg
-                                    width: parent.width
-                                    fillMode: Image.PreserveAspectFit
-                                    source: model.content
-                                    asynchronous: true
-                                    autoTransform: true     // honour EXIF orientation
-                                    visible: false
-                                    Behavior on opacity { NumberAnimation { duration: 200 } }
-                                    opacity: status === Image.Ready ? 1.0 : 0.0
-                                }
-                                Rectangle {
-                                    id: bImgMask
-                                    anchors.fill: parent
-                                    radius: Style.thumbRadius
-                                    visible: false
-                                }
-                                OpacityMask {
-                                    anchors.fill: parent
-                                    source: bImg
-                                    maskSource: bImgMask
-                                    opacity: bImg.opacity
+                                // Note photo: smaller, aligned
+                                readonly property bool small: model.type === "noteImage"
+                                readonly property string align: page.post ? (page.post.mediaAlign || "left") : "left"
+
+                                Item {
+                                    id: bFrame
+                                    width: parent.small ? Math.min(parent.width * 0.65, units.gu(40)) : parent.width
+                                    height: bImg.height
+                                    x: !parent.small ? 0
+                                       : parent.align === "center" ? (parent.width - width) / 2
+                                       : parent.align === "right" ? parent.width - width : 0
+
+                                    Rectangle {
+                                        anchors.fill: parent
+                                        radius: Style.thumbRadius
+                                        color: Style.iconBackground
+                                    }
+                                    Image {
+                                        id: bImg
+                                        width: parent.width
+                                        fillMode: Image.PreserveAspectFit
+                                        source: model.content
+                                        asynchronous: true
+                                        autoTransform: true     // honour EXIF orientation
+                                        visible: false
+                                        Behavior on opacity { NumberAnimation { duration: 200 } }
+                                        opacity: status === Image.Ready ? 1.0 : 0.0
+                                    }
+                                    Rectangle {
+                                        id: bImgMask
+                                        anchors.fill: parent
+                                        radius: Style.thumbRadius
+                                        visible: false
+                                    }
+                                    OpacityMask {
+                                        anchors.fill: parent
+                                        source: bImg
+                                        maskSource: bImgMask
+                                        opacity: bImg.opacity
+                                    }
                                 }
                             }
                         }
@@ -1308,6 +1401,10 @@ Page {
                                     font.pixelSize: Config.wideMode ? Style.fontMedium * 1.2 : Style.fontMedium
                                     font.family: Style.fontFor(text)
                                     color: Style.textPrimary
+                                    // Note text follows its alignment
+                                    horizontalAlignment: !page.post || !page.post.isNote ? TextEdit.AlignLeft
+                                        : page.post.mediaAlign === "center" ? TextEdit.AlignHCenter
+                                        : page.post.mediaAlign === "right" ? TextEdit.AlignRight : TextEdit.AlignLeft
                                     // Flat look, not a text field
                                     StyleHints {
                                         backgroundColor: "transparent"
@@ -1649,7 +1746,7 @@ Page {
                                 // guards against negative width
                                 width: Math.max(units.gu(4), parent.width - units.gu(6.5) - Style.spacingS)
                                 anchors.verticalCenter: parent.verticalCenter
-                                text: modelData.title || ""
+                                text: modelData.title || modelData.noteText || ""
                                 font.pixelSize: Style.fontSmall
                                 font.weight: Font.DemiBold
                                 font.family: Style.fontFor(text)
@@ -1675,6 +1772,8 @@ Page {
                     permlink: page.permlink
                     voteType: "post"
                     onChain: page.post ? (page.post.postToBlockchain !== false) : true
+                    // Owner-only AI mark
+                    showAi: (Config.ownedCommunityIdSet, Config.showAiBadge(page.post))
                     createdAt: page.post ? (page.post.date || "") : ""
                     showComments: false
                     showVotersLabel: false
@@ -1933,6 +2032,17 @@ Page {
 
         // composerArea (reply banner + pill composer) reparents in here; declared under sidePanel.
     }
+    }
+
+    // Tap outside hides keyboard
+    MouseArea {
+        anchors.fill: scroll
+        enabled: composer.activeFocus
+        onPressed: {
+            Qt.inputMethod.hide();
+            scroll.forceActiveFocus();
+            mouse.accepted = false;
+        }
     }
 
     // Fullscreen host for body embeds (mirrors VideoDetailPage's fsHost)

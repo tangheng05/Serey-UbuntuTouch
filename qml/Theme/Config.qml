@@ -6,7 +6,10 @@ QtObject {
     id: config
 
     // App version shown in Settings and reported to the web bridge; keep in sync with manifest.json.in "version" on every release.
-    readonly property string appVersion: "1.1.15"
+    readonly property string appVersion: "1.1.22"
+
+    // set by a tap that opens the comment box, so KeyboardDismisser leaves it open
+    property bool keepKeyboardTap: false
 
     // Single source of truth for the convergence breakpoint, shared by Main.qml and AdaptiveStack.qml so the two never drift out of sync.
     readonly property real convergenceBreakpoint: units.gu(80)
@@ -28,6 +31,9 @@ QtObject {
     readonly property bool debugWebApp: false
     // Scroll benchmark once per load; scrolls the page, needs debugWebApp on too
     readonly property bool debugScrollTest: false
+    // Temp: [navperf] My Feed <-> Homepage timings; auto = scripted wide-window round trips
+    readonly property bool debugNavPerf: true
+    readonly property bool debugNavPerfAuto: false
     property bool useLocalDev: false
 
     readonly property string baseUrl: useLocalDev ? devBase : prodBase
@@ -68,6 +74,12 @@ QtObject {
     // Dedicated video storage API (tus resumable uploads); see Uploads.js for the scoped-token upload flow.
     readonly property string storageCreateUploadUrl: "https://serey.io/api/storage/create-upload"
     readonly property string storageDeleteUploadUrl: "https://serey.io/api/storage/delete-upload"
+
+    // Winston AI check via web's server routes (key stays server-side)
+    readonly property string aiDetectUrl: "https://serey.io/api/ai/detect-content"
+    readonly property string aiCreditReportUrl: "https://serey.io/api/ai/report-credit-failure"
+    // AI scan scope: Netherlands + everything under it
+    readonly property int netherlandsCommunityId: 99
 
     // Homepage mini-app: a single fixed site, filtered client-side via a `community_id` query param rather than switching domains.
     readonly property string homeLandingPageUrl: "https://khmer.serey.io"
@@ -152,6 +164,22 @@ QtObject {
         return -1;
     }
 
+    // Top-level (country) community id for a lowercase ISO2 code, or "". An exact
+    // name beats a substring hit, so a hub titled after a country can't take its place.
+    function countryCommunityId(code) {
+        if (!code) return "";
+        var loose = "";
+        for (var t in topLevelCommunityIds) {
+            var n = communityById[t];
+            if (!n || Flags.flagCodeFromTitle(n.title) !== code) continue;
+            if (Flags.COUNTRY_NAME_TO_ISO2[String(n.title).trim().toLowerCase()] === code) return t;
+            if (!loose) loose = t;
+        }
+        return loose;
+    }
+    // The reader's own country row (Cambodia included, unlike sources), "" until known.
+    readonly property string homeCountryCommunityId: countryCommunityId(detectedCountryCode.toLowerCase())
+
     // Map of community dns -> icon URL, fetched from the backend at startup so the source switcher shows each country's real icon.
     property var iconByDns: ({})
 
@@ -217,6 +245,23 @@ QtObject {
         return names.join(" - ");
     }
 
+    // Publish-scope rows for a community, generated from its real ancestor chain
+    function scopeOptionsFor(id, tr) {
+        var chain = scopeChainFor(id);
+        var opts = [{ "id": 0, "label": scopePath(chain, -1), "hint": tr("Also shown in the Global feed.") }];
+        for (var i = chain.length - 1; i >= 0; i--) {
+            var hint = chain[i].isRoot
+                ? tr("Everywhere except the Global feed.")
+                : (i === 0 ? tr("Only people browsing %1.").arg(chain[i].name)
+                           : tr("%1 and the platforms under it.").arg(chain[i].name));
+            // the root's path reads the same as no ceiling
+            var label = scopePath(chain, i);
+            if (label === opts[0].label) label = tr("Not on Global");
+            opts.push({ "id": chain[i].id, "label": label, "hint": hint });
+        }
+        return opts;
+    }
+
     // True for both spellings of Global: the id-0 pseudo-source (no filter) and
     // the real Global community row, which the picker and mini-app navigation can
     // select by id. They share a dns, so match on that rather than a hard-coded id.
@@ -265,6 +310,23 @@ QtObject {
             idStr = parentStr;
         }
         return out;
+    }
+
+    // "Made with AI" badge: flagged + NL scope + viewer owns post's community (web rule)
+    function showAiBadge(post) {
+        if (!post || !post.isAiGenerated) return false;
+        var cid = Number(post.communityId || 0);
+        return cid > 0 && !!ownedCommunityIdSet[cid] && isUnderCommunity(cid, netherlandsCommunityId);
+    }
+
+    // True if `id` is `ancestorId` or nested under it
+    function isUnderCommunity(id, ancestorId) {
+        if (!(Number(id) > 0) || !(Number(ancestorId) > 0)) return false;
+        var chain = scopeChainFor(id);
+        if (chain.length === 0) return Number(id) === Number(ancestorId);
+        for (var i = 0; i < chain.length; i++)
+            if (chain[i].id === Number(ancestorId)) return true;
+        return false;
     }
 
     // Looks up a community's {title, icon, dns, ...} by id from the cached tree, or null if unknown

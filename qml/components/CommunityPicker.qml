@@ -5,6 +5,7 @@ import QtGraphicalEffects 1.0
 import "../Theme"
 import "../Session"
 import "../services/CommunitySubscriberService.js" as SubscriberService
+import "../services/Mappers.js" as M
 
 Item {
     id: picker
@@ -306,10 +307,19 @@ Item {
             }
         }
 
+        // Anonymous communities are hidden. Filtered where each list arrives, so the
+        // "no category matched" fallbacks below can't bring them back.
+        function _realOnly(comms) {
+            return comms.filter(function (c) { return !M.isAnonymousCommunity(c) })
+        }
+
         function _sortCats(cats) {
             // Move any category named "OTHERS" (case-insensitive) to the bottom
             var others = [], rest = []
             for (var i = 0; i < cats.length; i++) {
+                // An "Anonymous" category only ever holds anonymous communities
+                if (/^anonymous\b/i.test(cats[i].name || "")) continue
+                if (cats[i].communities.length === 0) continue
                 if (cats[i].name.toUpperCase() === "OTHERS") others.push(cats[i])
                 else rest.push(cats[i])
             }
@@ -412,7 +422,7 @@ Item {
                         if (!_ok(xhr)) { anyRegionalFailed = true }
                         else try {
                             var d = JSON.parse(xhr.responseText)
-                            var comms = d.data || d.communities || d.results || []
+                            var comms = _realOnly(d.data || d.communities || d.results || [])
                             for (var c = 0; c < comms.length; c++) allComms.push(comms[c])
                         } catch (e) { }
                         _onRegionalDone()
@@ -433,7 +443,7 @@ Item {
                 var sourceComms = []
                 try {
                     var d = JSON.parse(xhrP.responseText)
-                    sourceComms = d.data || d.communities || d.results || []
+                    sourceComms = _realOnly(d.data || d.communities || d.results || [])
                 } catch (e) { }
 
                 if (sourceComms.length === 0) { _store(srcIndex, []); return }
@@ -765,8 +775,8 @@ Item {
                                                 height: units.gu(3.2)
                                                 width: pillContent.width + units.gu(2)
                                                 radius: Style.pillRadius
-                                                color: Qt.rgba(
-                                                    Style.brand.r, Style.brand.g, Style.brand.b, 0.15)
+                                                color: catData.dark ? "#000000"
+                                                       : Qt.rgba(Style.brand.r, Style.brand.g, Style.brand.b, 0.15)
 
                                                 Row {
                                                     id: pillContent
@@ -788,14 +798,14 @@ Item {
                                                         ColorOverlay {
                                                             anchors.fill: catIconImg
                                                             source: catIconImg
-                                                            color: Style.brand
+                                                            color: catData.dark ? "#FFFFFF" : Style.brand
                                                             visible: catIconImg.status === Image.Ready
                                                         }
 
                                                         Icon {
                                                             anchors.fill: parent
                                                             name: "view-grid-symbolic"
-                                                            color: Style.brand
+                                                            color: catData.dark ? "#FFFFFF" : Style.brand
                                                             visible: catIconImg.status !== Image.Ready
                                                         }
                                                     }
@@ -807,7 +817,7 @@ Item {
                                                         font.weight: Font.Bold
                                                         font.family: Style.fontFor(text)
                                                         font.letterSpacing: units.dp(0.6)
-                                                        color: Style.brand
+                                                        color: catData.dark ? "#FFFFFF" : Style.brand
                                                     }
                                                 }
                                             }
